@@ -62,7 +62,7 @@ test("QQ 表情使用原始图片字节，并与普通图片分别去重", async
   }
 });
 
-test("QQ 表情在实际投递时按账号限频，跨会话、重启和并发仍生效", async t => {
+test("QQ 表情按会话各自限频，跨重启和并发仍生效", async t => {
   t.mock.timers.enable({ apis: ["Date"], now: Date.UTC(2026, 0, 1) });
   const dir = mkdtempSync(join(tmpdir(), "anteros-sticker-"));
   t.after(() => rmSync(dir, { recursive: true, force: true }));
@@ -78,28 +78,35 @@ test("QQ 表情在实际投递时按账号限频，跨会话、重启和并发�
   function gateway(accountId: string) {
     return new Gateway(db, provider, { accountId, backfillMaxPages: 0, backfillPageLimit: 10 });
   }
-  async function dispatch(g: Gateway, room: "group" | "private", ...segments: MessageSegment[]) {
-    const task = g.enqueueSend({ kind: "tool_image", conversationType: room, targetId: "123", payload: { kind: "segments", segments } });
+  async function dispatch(g: Gateway, room: "group" | "private", target: string, ...segments: MessageSegment[]) {
+    const task = g.enqueueSend({ kind: "tool_image", conversationType: room, targetId: target, payload: { kind: "segments", segments } });
     await (g as unknown as { executeSendTask(id: number): Promise<void> }).executeSendTask(task.id);
     return db.sendTaskById(task.id)!;
   }
   let a = gateway("A");
-  assert.equal((await dispatch(a, "group", sticker, sticker)).last_error, QQ_STICKER_COOLDOWN_MESSAGE);
-  const pair = await Promise.all([dispatch(a, "group", sticker), dispatch(a, "private", sticker)]);
-  assert.deepEqual(pair.map(row => row.status).sort(), ["confirmed", "failed"]);
+  // 一次只能一张
+  assert.equal((await dispatch(a, "group", "1", sticker, sticker)).last_error, QQ_STICKER_COOLDOWN_MESSAGE);
+  // 同一会话并发两张：只发出一张
+  const same = await Promise.all([dispatch(a, "group", "1", sticker), dispatch(a, "group", "1", sticker)]);
+  assert.deepEqual(same.map(row => row.status).sort(), ["confirmed", "failed"]);
   assert.equal(calls, 1);
-  assert.equal((await dispatch(a, "private", photo)).status, "confirmed");
-  assert.equal((await dispatch(gateway("B"), "group", sticker)).status, "confirmed");
+  // 其他群、私聊、同号私聊与同号群互不影响
+  assert.equal((await dispatch(a, "group", "2", sticker)).status, "confirmed");
+  assert.equal((await dispatch(a, "private", "1", sticker)).status, "confirmed");
+  assert.equal((await dispatch(a, "private", "1", photo)).status, "confirmed");
+  assert.equal((await dispatch(gateway("B"), "group", "1", sticker)).status, "confirmed");
+  assert.equal(calls, 5);
+  // 重启后冷却仍在
   db.close();
   db = new Database(filename);
   a = gateway("A");
   t.mock.timers.tick(179_999);
-  assert.equal((await dispatch(a, "private", sticker)).last_error, QQ_STICKER_COOLDOWN_MESSAGE);
+  assert.equal((await dispatch(a, "group", "1", sticker)).last_error, QQ_STICKER_COOLDOWN_MESSAGE);
   t.mock.timers.tick(1);
   status = "failed";
-  assert.equal((await dispatch(a, "private", sticker)).status, "failed");
+  assert.equal((await dispatch(a, "group", "1", sticker)).status, "failed");
   status = "unknown";
-  assert.equal((await dispatch(a, "group", sticker)).status, "unknown");
-  assert.equal((await dispatch(a, "private", sticker)).last_error, QQ_STICKER_COOLDOWN_MESSAGE);
-  assert.equal(calls, 5);
+  assert.equal((await dispatch(a, "group", "1", sticker)).status, "unknown");
+  assert.equal((await dispatch(a, "group", "1", sticker)).last_error, QQ_STICKER_COOLDOWN_MESSAGE);
+  assert.equal(calls, 7);
 });

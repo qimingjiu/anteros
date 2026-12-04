@@ -148,9 +148,9 @@ export class SendImageService {
           image_urls: { type: "array", items: { type: "string", maxLength: 8192 }, maxItems: MAX_IMAGES,
             description: "公开 HTTPS 的 png/jpeg/webp/gif 直链，每张不超过 4MB" },
           ...(message.providerId === "onebot" ? {
-            as_sticker: { type: "boolean", description: "将一张已有图片作为 QQ 自定义表情发送。每个账号所有群聊、私聊共用 3 分钟冷却。" },
+            as_sticker: { type: "boolean", description: "将一张已有图片作为 QQ 自定义表情发送。每个群聊、私聊各自 3 分钟冷却。" },
             sticker_id: { type: "integer", minimum: 1, maximum: BUNDLED_STICKER_COUNT,
-              description: "直接发送内置猫好奇表情，只需填一个编号。如 5 戴耳机、8 大哭、21 戴墨镜、47 加油、52 看书。每 3 分钟限一张。" },
+              description: "直接发送内置猫好奇表情，只需填一个编号。如 5 戴耳机、8 大哭、21 戴墨镜、47 加油、52 看书。同一会话每 3 分钟限一张。" },
           } : {}),
           text: { type: "string", minLength: 1, maxLength: 1000, description: "可选；与图片同一条消息发送的文字" },
           ...(this.deps.crossPlatform ? { destination: { type: "string", description: "主人本条原话明确要求跨端发送时，填写已绑定的目的地别名。" } } : {}),
