@@ -1,9 +1,12 @@
 import assert from "node:assert/strict";
+import { mkdtempSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import { test } from "node:test";
 import { Database } from "../src/db/index.js";
-import type { Gateway } from "../src/gateway/index.js";
+import { Gateway, QQ_STICKER_COOLDOWN_MESSAGE } from "../src/gateway/index.js";
 import { ReplyImageStore, SendImageService } from "../src/tools/send-image.js";
-import type { MessageRecord } from "../src/types.js";
+import type { MessageRecord, MessageSegment, Provider, SendResult } from "../src/types.js";
 
 test("QQ 表情使用原始图片字节，并与普通图片分别去重", async t => {
   const db = new Database(":memory:");
@@ -43,4 +46,60 @@ test("QQ 表情使用原始图片字节，并与普通图片分别去重", async
   assert.equal(service.toolsFor(discord, store)[0]?.inputSchema.properties?.as_sticker, undefined);
   assert.equal((await service.createAndSend({ ...args, as_sticker: true }, discord, store)).reason, "invalid_input");
   assert.equal(sent.length, 2);
+  assert.equal((await service.createAndSend({ as_sticker: true, image_ids: [image!.id, image!.id] }, message, store)).reason, "invalid_input");
+  assert.equal((await service.createAndSend({ sticker_id: 5, ...args }, message, store)).reason, "invalid_input");
+  for (const id of [0, 75, 1.5, "../file"]) {
+    assert.equal((await service.createAndSend({ sticker_id: id }, message, store)).reason, "invalid_input");
+  }
+  for (const id of [5, 74]) {
+    const result = await service.createAndSend({ sticker_id: id }, message, store);
+    assert.equal(result.status, "confirmed");
+    const payload = sent.at(-1)!.payload;
+    assert.ok(payload.kind === "segments" && payload.segments[0]?.type === "image");
+    const segment = payload.segments[0];
+    assert.equal(segment.data.sub_type, 1);
+    assert.ok(segment.data.file!.startsWith(id === 5 ? "base64://R0lG" : "base64://iVBOR"));
+  }
+});
+
+test("QQ 表情在实际投递时按账号限频，跨会话、重启和并发仍生效", async t => {
+  t.mock.timers.enable({ apis: ["Date"], now: Date.UTC(2026, 0, 1) });
+  const dir = mkdtempSync(join(tmpdir(), "anteros-sticker-"));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const filename = join(dir, "queue.db");
+  let db = new Database(filename);
+  t.after(() => db.close());
+  const sticker: MessageSegment = { type: "image", data: { file: "base64://AA==", sub_type: 1 } };
+  const photo: MessageSegment = { type: "image", data: { file: "base64://AA==" } };
+  let status: SendResult["status"] = "confirmed";
+  let calls = 0;
+  const send = async () => { calls++; return { status }; };
+  const provider = { providerId: "onebot", sendGroupMsg: send, sendPrivateMsg: send } as unknown as Provider;
+  function gateway(accountId: string) {
+    return new Gateway(db, provider, { accountId, backfillMaxPages: 0, backfillPageLimit: 10 });
+  }
+  async function dispatch(g: Gateway, room: "group" | "private", ...segments: MessageSegment[]) {
+    const task = g.enqueueSend({ kind: "tool_image", conversationType: room, targetId: "123", payload: { kind: "segments", segments } });
+    await (g as unknown as { executeSendTask(id: number): Promise<void> }).executeSendTask(task.id);
+    return db.sendTaskById(task.id)!;
+  }
+  let a = gateway("A");
+  assert.equal((await dispatch(a, "group", sticker, sticker)).last_error, QQ_STICKER_COOLDOWN_MESSAGE);
+  const pair = await Promise.all([dispatch(a, "group", sticker), dispatch(a, "private", sticker)]);
+  assert.deepEqual(pair.map(row => row.status).sort(), ["confirmed", "failed"]);
+  assert.equal(calls, 1);
+  assert.equal((await dispatch(a, "private", photo)).status, "confirmed");
+  assert.equal((await dispatch(gateway("B"), "group", sticker)).status, "confirmed");
+  db.close();
+  db = new Database(filename);
+  a = gateway("A");
+  t.mock.timers.tick(179_999);
+  assert.equal((await dispatch(a, "private", sticker)).last_error, QQ_STICKER_COOLDOWN_MESSAGE);
+  t.mock.timers.tick(1);
+  status = "failed";
+  assert.equal((await dispatch(a, "private", sticker)).status, "failed");
+  status = "unknown";
+  assert.equal((await dispatch(a, "group", sticker)).status, "unknown");
+  assert.equal((await dispatch(a, "private", sticker)).last_error, QQ_STICKER_COOLDOWN_MESSAGE);
+  assert.equal(calls, 5);
 });

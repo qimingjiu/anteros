@@ -13,6 +13,7 @@ import { logger } from "../util/logger.js";
 import { sleep } from "../util/misc.js";
 
 const log = logger("gateway");
+export const QQ_STICKER_COOLDOWN_MESSAGE = "同一 QQ 账号每 3 分钟最多发 1 张表情包，本次已跳过。";
 
 export type { GatewayEvent, MessageRecord, MessageSegment } from "../types.js";
 
@@ -337,6 +338,13 @@ export class Gateway {
       this.db.finishSendTask(taskId, "failed", "发送者已被静默屏蔽，取消待发回复");
       return;
     }
+    const stickerCount = this.provider.providerId === "onebot" && payload.kind === "segments"
+      ? payload.segments.filter(s => s.type === "image" && s.data.sub_type === 1).length : 0;
+    if (stickerCount > 1 || (stickerCount === 1 && !this.db.tryReserveQqSticker(this.accountId, taskId))) {
+      this.db.finishSendTask(taskId, "failed", QQ_STICKER_COOLDOWN_MESSAGE);
+      this.stats.sentFailed++;
+      return;
+    }
     let result: SendResult;
     try {
       if (payload.kind === "poke") {
@@ -365,6 +373,7 @@ export class Gateway {
     } catch (e) {
       result = { status: "unknown", error: (e as Error).message };
     }
+    if (stickerCount === 1) this.db.finishQqSticker(this.accountId, taskId, result.status);
     this.db.finishSendTask(taskId, result.status, result.error, result.messageId);
     // 已确认发送的文本消息回写消息库：下一轮对话的上下文里要能看到"自己说过什么"
     if (result.status === "confirmed" && result.messageId && payload.kind === "segments") {

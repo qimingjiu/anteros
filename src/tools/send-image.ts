@@ -1,8 +1,9 @@
 import dns from "node:dns";
+import { readFile } from "node:fs/promises";
 import net from "node:net";
 import { Agent as HttpAgent } from "undici";
 import type { Database } from "../db/index.js";
-import type { Gateway } from "../gateway/index.js";
+import { QQ_STICKER_COOLDOWN_MESSAGE, type Gateway } from "../gateway/index.js";
 import type { CrossPlatformDelivery, CrossPlatformDestination } from "../cross-platform/index.js";
 import type { MessageRecord, MessageSegment, SendStatus, ToolDef, ToolImage } from "../types.js";
 import { sleep, stableHash } from "../util/misc.js";
@@ -10,6 +11,7 @@ import { isPrivateAddress, readBounded } from "./web-http.js";
 
 const MAX_IMAGE_BYTES = 4 * 1024 * 1024;
 const MAX_IMAGES = 4;
+const BUNDLED_STICKER_COUNT = 74;
 const DOWNLOAD_TIMEOUT_MS = 15000;
 
 export interface NumberedToolImage extends ToolImage { id: string }
@@ -145,8 +147,11 @@ export class SendImageService {
             description: "本次回复流程中的工具图片编号，例如 [\"img1\",\"img2\"]" },
           image_urls: { type: "array", items: { type: "string", maxLength: 8192 }, maxItems: MAX_IMAGES,
             description: "公开 HTTPS 的 png/jpeg/webp/gif 直链，每张不超过 4MB" },
-          ...(message.providerId === "onebot" ? { as_sticker: { type: "boolean",
-            description: "在当前 QQ 会话发送自定义表情包时设为 true，建议单独发一张。发送照片、截图或普通动图时省略。" } } : {}),
+          ...(message.providerId === "onebot" ? {
+            as_sticker: { type: "boolean", description: "将一张已有图片作为 QQ 自定义表情发送。每个账号所有群聊、私聊共用 3 分钟冷却。" },
+            sticker_id: { type: "integer", minimum: 1, maximum: BUNDLED_STICKER_COUNT,
+              description: "直接发送内置猫好奇表情，只需填一个编号。如 5 戴耳机、8 大哭、21 戴墨镜、47 加油、52 看书。每 3 分钟限一张。" },
+          } : {}),
           text: { type: "string", minLength: 1, maxLength: 1000, description: "可选；与图片同一条消息发送的文字" },
           ...(this.deps.crossPlatform ? { destination: { type: "string", description: "主人本条原话明确要求跨端发送时，填写已绑定的目的地别名。" } } : {}),
         },
@@ -167,7 +172,7 @@ export class SendImageService {
 
   async createAndSend(args: Record<string, unknown>, message: MessageRecord, store: ReplyImageStore): Promise<SendImageResult> {
     if (!this.allowed(message)) return failure("forbidden", "只允许由当前账号主人的有效实时消息发送图片");
-    const allowed = ["image_ids", "image_urls", "text", ...(message.providerId === "onebot" ? ["as_sticker"] : []),
+    const allowed = ["image_ids", "image_urls", "text", ...(message.providerId === "onebot" ? ["as_sticker", "sticker_id"] : []),
       ...(this.deps.crossPlatform ? ["destination"] : [])];
     if (Object.keys(args).some(key => !allowed.includes(key))) {
       return failure("invalid_input", `send_image 只接受 ${allowed.join("、")}`);
@@ -175,7 +180,12 @@ export class SendImageService {
     if (args.as_sticker !== undefined && typeof args.as_sticker !== "boolean") {
       return failure("invalid_input", "as_sticker 必须是布尔值");
     }
-    const asSticker = args.as_sticker === true;
+    const stickerId = args.sticker_id;
+    if (stickerId !== undefined && (typeof stickerId !== "number" || !Number.isInteger(stickerId)
+      || stickerId < 1 || stickerId > BUNDLED_STICKER_COUNT || args.as_sticker === false)) {
+      return failure("invalid_input", `sticker_id 必须是 1 到 ${BUNDLED_STICKER_COUNT} 的表情编号，不能与 as_sticker=false 同用`);
+    }
+    const asSticker = stickerId !== undefined || args.as_sticker === true;
     if (args.destination !== undefined && typeof args.destination !== "string") {
       return failure("invalid_input", "跨端目的地必须是已绑定的别名");
     }
@@ -189,7 +199,9 @@ export class SendImageService {
       || !Array.isArray(urls) || urls.some(url => typeof url !== "string")) {
       return failure("invalid_input", "image_ids 和 image_urls 必须是字符串数组");
     }
-    if (ids.length + urls.length < 1 || ids.length + urls.length > MAX_IMAGES) {
+    const imageCount = ids.length + urls.length + Number(stickerId !== undefined);
+    if (asSticker && imageCount !== 1) return failure("invalid_input", "表情包每次只能发一张，请只选一个编号或一个图片来源");
+    if (imageCount < 1 || imageCount > MAX_IMAGES) {
       return failure("invalid_input", "每次必须提供 1 到 4 张图片（编号和 URL 合计）");
     }
     if (args.text !== undefined && (typeof args.text !== "string" || !args.text.trim() || args.text.length > 1000)) {
@@ -207,10 +219,10 @@ export class SendImageService {
       || message.conversationId !== (message.groupId ? `group_${message.groupId}` : `private_${message.senderId}`)) {
       return failure("invalid_conversation", "图片请求的真实会话无效");
     }
-    const imageCount = ids.length + urls.length;
     const keyPrefix = asSticker ? "send_sticker" : "send_image";
     const taskKey = `${keyPrefix}:v1:${stableHash(JSON.stringify([
       message.accountId, message.conversationId, message.senderId, message.eventKey, ids, normalizedUrls, args.text ?? null,
+      ...(stickerId === undefined ? [] : [stickerId]),
     ]))}`;
     const prior = this.deps.db.db.prepare("SELECT id FROM send_tasks WHERE task_key = ?").get(taskKey) as { id: number } | undefined;
     if (prior) return this.waitForTask(prior.id, imageCount, true);
@@ -218,6 +230,14 @@ export class SendImageService {
     try { downloaded = await Promise.all(normalizedUrls.map(url => (this.deps.downloadImage ?? downloadSendImage)(url))); }
     catch { return failure("image_unavailable", "图片 URL 下载失败、超时或地址、格式、大小不符合要求；本次未入队发送", imageCount); }
     const images = [...selected.map(entry => entry.image!), ...downloaded];
+    if (stickerId !== undefined) {
+      const extension = stickerId <= 70 ? "gif" : "png";
+      const filename = `cat-${String(stickerId).padStart(2, "0")}.${extension}`;
+      try {
+        const data = await readFile(new URL(`../../assets/stickers/meow-haoqi/${filename}`, import.meta.url));
+        images.push({ data: data.toString("base64"), mimeType: `image/${extension}` });
+      } catch { return failure("image_unavailable", `内置表情 ${filename} 读取失败`); }
+    }
     if (route) {
       const extensions: Record<ToolImage["mimeType"], string> = {
         "image/png": "png", "image/jpeg": "jpg", "image/webp": "webp", "image/gif": "gif",
@@ -255,6 +275,9 @@ export class SendImageService {
       return { status: "confirmed", imageCount, taskId, reused, detail: "图片已发到当前会话，协议端已确认发送成功。" };
     }
     if (receipt?.status === "failed") {
+      if (receipt.last_error === QQ_STICKER_COOLDOWN_MESSAGE) {
+        return { status: "failed", imageCount, taskId, reused, reason: "sticker_cooldown", detail: receipt.last_error };
+      }
       return { status: "failed", imageCount, taskId, reused, reason: "send_failed", detail: "图片发送失败；没有自动重发。" };
     }
     return { status: "unknown", imageCount, taskId, reused, reason: "delivery_unknown",
