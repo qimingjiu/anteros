@@ -2,7 +2,7 @@
 
 export type MessageSegment =
   | { type: "text"; data: { text: string } }
-  | { type: "image"; data: { url?: string; file?: string } }
+  | { type: "image"; data: { url?: string; file?: string; sub_type?: 1 } }
   | { type: "at"; data: { qq: string } }
   | { type: "reply"; data: { id: string } }
   | { type: "face"; data: { id: string } }

@@ -145,6 +145,8 @@ export class SendImageService {
             description: "本次回复流程中的工具图片编号，例如 [\"img1\",\"img2\"]" },
           image_urls: { type: "array", items: { type: "string", maxLength: 8192 }, maxItems: MAX_IMAGES,
             description: "公开 HTTPS 的 png/jpeg/webp/gif 直链，每张不超过 4MB" },
+          ...(message.providerId === "onebot" ? { as_sticker: { type: "boolean",
+            description: "在当前 QQ 会话发送自定义表情包时设为 true，建议单独发一张。发送照片、截图或普通动图时省略。" } } : {}),
           text: { type: "string", minLength: 1, maxLength: 1000, description: "可选；与图片同一条消息发送的文字" },
           ...(this.deps.crossPlatform ? { destination: { type: "string", description: "主人本条原话明确要求跨端发送时，填写已绑定的目的地别名。" } } : {}),
         },
@@ -165,16 +167,22 @@ export class SendImageService {
 
   async createAndSend(args: Record<string, unknown>, message: MessageRecord, store: ReplyImageStore): Promise<SendImageResult> {
     if (!this.allowed(message)) return failure("forbidden", "只允许由当前账号主人的有效实时消息发送图片");
-    const allowed = ["image_ids", "image_urls", "text", ...(this.deps.crossPlatform ? ["destination"] : [])];
+    const allowed = ["image_ids", "image_urls", "text", ...(message.providerId === "onebot" ? ["as_sticker"] : []),
+      ...(this.deps.crossPlatform ? ["destination"] : [])];
     if (Object.keys(args).some(key => !allowed.includes(key))) {
-      return failure("invalid_input", "send_image 只接受 image_ids、image_urls 和 text");
+      return failure("invalid_input", `send_image 只接受 ${allowed.join("、")}`);
     }
+    if (args.as_sticker !== undefined && typeof args.as_sticker !== "boolean") {
+      return failure("invalid_input", "as_sticker 必须是布尔值");
+    }
+    const asSticker = args.as_sticker === true;
     if (args.destination !== undefined && typeof args.destination !== "string") {
       return failure("invalid_input", "跨端目的地必须是已绑定的别名");
     }
     let route: CrossPlatformDestination | undefined;
     try { route = this.deps.crossPlatform?.authorize(message, args.destination, "image"); }
     catch { return failure("forbidden", "本条原始消息没有授权向这个目的地发送图片"); }
+    if (route && asSticker) return failure("invalid_input", "自定义表情包仅支持发送到当前 QQ 会话");
     const ids = args.image_ids ?? [];
     const urls = args.image_urls ?? [];
     if (!Array.isArray(ids) || ids.some(id => typeof id !== "string")
@@ -200,7 +208,8 @@ export class SendImageService {
       return failure("invalid_conversation", "图片请求的真实会话无效");
     }
     const imageCount = ids.length + urls.length;
-    const taskKey = `send_image:v1:${stableHash(JSON.stringify([
+    const keyPrefix = asSticker ? "send_sticker" : "send_image";
+    const taskKey = `${keyPrefix}:v1:${stableHash(JSON.stringify([
       message.accountId, message.conversationId, message.senderId, message.eventKey, ids, normalizedUrls, args.text ?? null,
     ]))}`;
     const prior = this.deps.db.db.prepare("SELECT id FROM send_tasks WHERE task_key = ?").get(taskKey) as { id: number } | undefined;
@@ -223,7 +232,7 @@ export class SendImageService {
     const segments: MessageSegment[] = [];
     if (typeof args.text === "string") segments.push({ type: "text", data: { text: args.text } });
     for (const image of images) {
-      segments.push({ type: "image", data: { file: `base64://${image.data}` } });
+      segments.push({ type: "image", data: { file: `base64://${image.data}`, ...(asSticker ? { sub_type: 1 as const } : {}) } });
     }
     let task: { id: number; reused: boolean };
     try {
