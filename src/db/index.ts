@@ -668,7 +668,7 @@ export class Database {
   }
 
   /** scopeKey 为「账号|会话」，每个群聊、私聊各自冷却。 */
-  tryReserveQqSticker(scopeKey: string, taskId: number): boolean {
+  tryReserveQqSticker(scopeKey: string, taskId: number, cooldownMs = QQ_STICKER_COOLDOWN_MS): boolean {
     const now = Date.now();
     const result = this.db.prepare(`
       INSERT INTO qq_sticker_cooldowns (scope_key, task_id, available_at_ms) VALUES (?, ?, ?)
@@ -676,12 +676,12 @@ export class Database {
       WHERE available_at_ms <= ? AND NOT EXISTS (
         SELECT 1 FROM send_tasks WHERE id = qq_sticker_cooldowns.task_id
         AND id != excluded.task_id AND status = 'in_flight'
-      )`).run(scopeKey, taskId, now + QQ_STICKER_COOLDOWN_MS, now);
+      )`).run(scopeKey, taskId, now + cooldownMs, now);
     return result.changes === 1;
   }
 
-  finishQqSticker(scopeKey: string, taskId: number, status: "confirmed" | "failed" | "unknown"): void {
-    const availableAt = status === "failed" ? 0 : Date.now() + QQ_STICKER_COOLDOWN_MS;
+  finishQqSticker(scopeKey: string, taskId: number, status: "confirmed" | "failed" | "unknown", cooldownMs = QQ_STICKER_COOLDOWN_MS): void {
+    const availableAt = status === "failed" ? 0 : Date.now() + cooldownMs;
     this.db.prepare("UPDATE qq_sticker_cooldowns SET available_at_ms = ? WHERE scope_key = ? AND task_id = ?")
       .run(availableAt, scopeKey, taskId);
   }

@@ -8,6 +8,7 @@ import type { CrossPlatformDelivery, CrossPlatformDestination } from "../cross-p
 import type { MessageRecord, MessageSegment, SendStatus, ToolDef, ToolImage } from "../types.js";
 import { sleep, stableHash } from "../util/misc.js";
 import { isPrivateAddress, readBounded } from "./web-http.js";
+import { readImageFile, STICKER_KEY_PATTERN, type StickerLibrary } from "./sticker-library.js";
 
 const MAX_IMAGE_BYTES = 4 * 1024 * 1024;
 const MAX_IMAGES = 4;
@@ -129,14 +130,20 @@ export interface SendImageDeps {
   crossPlatform?: CrossPlatformDelivery;
   familyRoomFor?: (source: MessageRecord) => string | undefined;
   downloadImage?: typeof downloadSendImage;
+  /** 语义表情库（内置猫图 + STICKER_EXTRA_DIR 私人收藏）；未提供时没有 sticker_search 和 sticker_key。 */
+  stickers?: StickerLibrary;
 }
+
+/** 回复正文出现「接住」时附发专属图；同一会话 1 分钟内只发一次，不占 3 分钟表情冷却。 */
+export const JIEZHU_TRIGGER = "接住";
 
 export class SendImageService {
   constructor(private deps: SendImageDeps) {}
 
   toolsFor(message: MessageRecord, images: ReplyImageStore): ToolDef[] {
     if (!this.allowed(message)) return [];
-    return [{
+    const stickers = message.providerId === "onebot" ? this.deps.stickers : undefined;
+    const tools: ToolDef[] = [{
       name: "send_image",
       description: "主人要截图或图片时，用它把图片真正发到当前 QQ 会话，不要只甩链接。image_ids 引用本轮工具图片说明中列出的编号（如 img1），image_urls 可传公开 HTTPS 图片直链；两者可混用，一次总共最多 4 张。text 可选，和图片来自同一条消息，最多 1000 字；省略 text 就只发图片。只发当前群或私聊，不能指定其他收件人。返回 JSON 仅 confirmed 表示协议确认成功，unknown 禁止重试。发过图后，最终文字回复不要重复图片内容，也不要再次贴图片链接。",
       private: true,
@@ -150,7 +157,9 @@ export class SendImageService {
           ...(message.providerId === "onebot" ? {
             as_sticker: { type: "boolean", description: "将一张已有图片作为 QQ 自定义表情发送。每个群聊、私聊各自 3 分钟冷却。" },
             sticker_id: { type: "integer", minimum: 1, maximum: BUNDLED_STICKER_COUNT,
-              description: "直接发送内置猫好奇表情，只需填一个编号。如 5 戴耳机、8 大哭、21 戴墨镜、47 加油、52 看书。同一会话每 3 分钟限一张。" },
+              description: "旧参数：内置猫好奇表情编号 1–74。想发表情请优先先调用 sticker_search，再用 sticker_key。" },
+            ...(stickers ? { sticker_key: { type: "string", pattern: STICKER_KEY_PATTERN,
+              description: "sticker_search 返回的 sticker_key（如 cat-05、wx-0123），单独填它即可作为表情发出。不要凭空编造编号。同一会话每 3 分钟限一张。" } } : {}),
           } : {}),
           text: { type: "string", minLength: 1, maxLength: 1000, description: "可选；与图片同一条消息发送的文字" },
           ...(this.deps.crossPlatform ? { destination: { type: "string", description: "主人本条原话明确要求跨端发送时，填写已绑定的目的地别名。" } } : {}),
@@ -163,6 +172,62 @@ export class SendImageService {
           detail: "图片发送回执不明；禁止重试，以免重复发送。" }); }
       },
     }];
+    if (stickers) tools.push({
+      name: "sticker_search",
+      description: "想在回复里配一张表情包时先用它：用中文描述想表达的情绪或场景（如「委屈 想哭」「好饿」「无语 白眼」「晚安」），返回最多几张候选的 sticker_key、画面描述、情绪和图上文字。挑最贴切的一张，再调用 send_image 只填 sticker_key 发出；没有合适的就不发。不要不搜就猜编号。表情每个会话 3 分钟限一张，别每句都配；聊严肃或难过的事时少用。",
+      private: true,
+      inputSchema: {
+        type: "object",
+        properties: {
+          query: { type: "string", minLength: 1, maxLength: 100, description: "想表达的情绪、动作或场景关键词，中文即可" },
+          emotion: { type: "string", maxLength: 10, description: "可选；只要带这个情绪标签的，如 开心、委屈、无语、生气、撒娇、晚安、加油" },
+          limit: { type: "integer", minimum: 1, maximum: 10, description: "返回几张候选，默认 5" },
+        },
+        required: ["query"],
+        additionalProperties: false,
+      },
+      execute: async args => JSON.stringify(this.searchStickers(args, message)),
+    });
+    return tools;
+  }
+
+  searchStickers(args: Record<string, unknown>, message: MessageRecord): Record<string, unknown> {
+    const stickers = message.providerId === "onebot" ? this.deps.stickers : undefined;
+    if (!this.allowed(message) || !stickers) return { status: "failed", reason: "forbidden", detail: "当前会话不能搜索表情" };
+    if (typeof args.query !== "string" || !args.query.trim() || args.query.length > 100
+      || (args.emotion !== undefined && typeof args.emotion !== "string")
+      || (args.limit !== undefined && (typeof args.limit !== "number" || !Number.isInteger(args.limit) || args.limit < 1 || args.limit > 10))) {
+      return { status: "failed", reason: "invalid_input", detail: "query 必须是 1–100 字；emotion 是字符串；limit 是 1–10 的整数" };
+    }
+    const results = stickers.search(args.query, { emotion: args.emotion as string | undefined, limit: args.limit as number | undefined });
+    return results.length
+      ? { status: "ok", results, detail: "挑一张最贴切的，用 send_image({sticker_key}) 发出；都不合适就别发。" }
+      : { status: "ok", results, detail: "没有匹配的表情，换个说法再搜，或者这次不发表情。" };
+  }
+
+  /**
+   * 机器人自己的回复正文出现「接住」时，紧跟着把专属图作为表情发到同一会话。
+   * 不经过主人授权（这是机器人自己的说话习惯），只在 QQ OneBot 生效；
+   * 每个会话 1 分钟内最多一次，且不占、也不受 3 分钟表情冷却限制。
+   */
+  async sendJiezhu(message: MessageRecord, replyText: string, familyRoomId?: string): Promise<"queued" | "skipped"> {
+    if (message.providerId !== "onebot" || message.accountId !== this.deps.accountId || !replyText.includes(JIEZHU_TRIGGER)) return "skipped";
+    const file = this.deps.stickers?.jiezhuPath();
+    if (!file) return "skipped";
+    let image: ToolImage;
+    try { image = await readImageFile(file); } catch { return "skipped"; }
+    try {
+      this.deps.gateway.enqueueSend({
+        taskKey: `jiezhu:v1:${stableHash(JSON.stringify([message.accountId, message.conversationId, message.eventKey]))}`,
+        kind: "tool_image",
+        conversationType: message.groupId ? "group" : "private",
+        targetId: message.groupId ?? message.senderId,
+        payload: { kind: "segments", requesterId: message.senderId, accountId: message.accountId, stickerCooldown: "jiezhu",
+          segments: [{ type: "image", data: { file: `base64://${image.data}`, sub_type: 1 } }],
+          ...(familyRoomId ? { familyRoomId, familySourceEventKey: message.eventKey } : {}) },
+      });
+    } catch { return "skipped"; }
+    return "queued";
   }
 
   private allowed(message: MessageRecord): boolean {
@@ -172,7 +237,8 @@ export class SendImageService {
 
   async createAndSend(args: Record<string, unknown>, message: MessageRecord, store: ReplyImageStore): Promise<SendImageResult> {
     if (!this.allowed(message)) return failure("forbidden", "只允许由当前账号主人的有效实时消息发送图片");
-    const allowed = ["image_ids", "image_urls", "text", ...(message.providerId === "onebot" ? ["as_sticker", "sticker_id"] : []),
+    const allowed = ["image_ids", "image_urls", "text",
+      ...(message.providerId === "onebot" ? ["as_sticker", "sticker_id", ...(this.deps.stickers ? ["sticker_key"] : [])] : []),
       ...(this.deps.crossPlatform ? ["destination"] : [])];
     if (Object.keys(args).some(key => !allowed.includes(key))) {
       return failure("invalid_input", `send_image 只接受 ${allowed.join("、")}`);
@@ -185,7 +251,12 @@ export class SendImageService {
       || stickerId < 1 || stickerId > BUNDLED_STICKER_COUNT || args.as_sticker === false)) {
       return failure("invalid_input", `sticker_id 必须是 1 到 ${BUNDLED_STICKER_COUNT} 的表情编号，不能与 as_sticker=false 同用`);
     }
-    const asSticker = stickerId !== undefined || args.as_sticker === true;
+    const stickerKey = args.sticker_key;
+    if (stickerKey !== undefined && (typeof stickerKey !== "string" || !new RegExp(STICKER_KEY_PATTERN).test(stickerKey)
+      || stickerId !== undefined || args.as_sticker === false)) {
+      return failure("invalid_input", "sticker_key 必须是 sticker_search 返回的编号（如 cat-05、wx-0123），不能与 sticker_id 或 as_sticker=false 同用");
+    }
+    const asSticker = stickerId !== undefined || stickerKey !== undefined || args.as_sticker === true;
     if (args.destination !== undefined && typeof args.destination !== "string") {
       return failure("invalid_input", "跨端目的地必须是已绑定的别名");
     }
@@ -199,7 +270,7 @@ export class SendImageService {
       || !Array.isArray(urls) || urls.some(url => typeof url !== "string")) {
       return failure("invalid_input", "image_ids 和 image_urls 必须是字符串数组");
     }
-    const imageCount = ids.length + urls.length + Number(stickerId !== undefined);
+    const imageCount = ids.length + urls.length + Number(stickerId !== undefined) + Number(stickerKey !== undefined);
     if (asSticker && imageCount !== 1) return failure("invalid_input", "表情包每次只能发一张，请只选一个编号或一个图片来源");
     if (imageCount < 1 || imageCount > MAX_IMAGES) {
       return failure("invalid_input", "每次必须提供 1 到 4 张图片（编号和 URL 合计）");
@@ -223,6 +294,7 @@ export class SendImageService {
     const taskKey = `${keyPrefix}:v1:${stableHash(JSON.stringify([
       message.accountId, message.conversationId, message.senderId, message.eventKey, ids, normalizedUrls, args.text ?? null,
       ...(stickerId === undefined ? [] : [stickerId]),
+      ...(stickerKey === undefined ? [] : [`key:${stickerKey}`]),
     ]))}`;
     const prior = this.deps.db.db.prepare("SELECT id FROM send_tasks WHERE task_key = ?").get(taskKey) as { id: number } | undefined;
     if (prior) return this.waitForTask(prior.id, imageCount, true);
@@ -237,6 +309,10 @@ export class SendImageService {
         const data = await readFile(new URL(`../../assets/stickers/meow-haoqi/${filename}`, import.meta.url));
         images.push({ data: data.toString("base64"), mimeType: `image/${extension}` });
       } catch { return failure("image_unavailable", `内置表情 ${filename} 读取失败`); }
+    }
+    if (typeof stickerKey === "string") {
+      try { images.push(await this.deps.stickers!.read(stickerKey)); }
+      catch (error) { return failure("image_unavailable", `${(error as Error).message}；本次未发送`); }
     }
     if (route) {
       const extensions: Record<ToolImage["mimeType"], string> = {

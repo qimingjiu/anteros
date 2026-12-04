@@ -40,6 +40,7 @@ import { IncomingDocumentService } from "./documents/incoming.js";
 import { TaskLedger } from "./tasks/index.js";
 import { MiniMaxMediaService } from "./tools/minimax-media.js";
 import { SendImageService } from "./tools/send-image.js";
+import { StickerLibrary } from "./tools/sticker-library.js";
 import { LabrysForwardService } from "./tools/labrys-forward.js";
 import { MuninnMemoryService } from "./tools/muninn-memory.js";
 import { FeishuToolsService } from "./tools/feishu-tools.js";
@@ -326,6 +327,7 @@ async function main(): Promise<void> {
       waitTimeoutMs:Math.min(60000,cfg.gateway.onebot.requestTimeoutMs+1500),
       crossPlatform,
       familyRoomFor: source => rooms?.roomFor(source),
+      stickers: StickerLibrary.fromEnv(),
     }) : null;
     const labrysForward = cfg.tools.enabled && process.env.LABRYS_FORWARD !== "off" ? new LabrysForwardService({
       db,accountId:cfg.gateway.accountId,ownerIds:(cfg.tools.ownerIds ?? cfg.admins).map(String),incoming:incomingDocuments,
