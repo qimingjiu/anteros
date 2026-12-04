@@ -139,6 +139,23 @@ web:
 
 ## 怎么用
 
+### QQ 表情包
+
+在已启用工具的 QQ 会话中，主人可以说「发个猫好奇戴耳机的表情」。机器人可用 `send_image({"sticker_id":5})` 发送随仓库附带的表情，也可用 `as_sticker: true` 发送一张已有图片。每个群聊、私聊各自 180 秒冷却，每次一张。冷却期间的新表情请求会跳过，普通图片照常发。[猫好奇素材目录](assets/stickers/meow-haoqi/)
+
+机器人想配表情时先调用 `sticker_search({"query":"委屈 想哭"})`，按画面描述、图上文字、标签、情绪和使用场景打分，返回几张候选的 `sticker_key`，再用 `send_image({"sticker_key":"cat-08"})` 发出。旧的 `sticker_id` 仍然可用。NSFW 条目和描述为「无法识别」的条目不会出现在搜索结果里。
+
+内置猫图的索引在 `assets/stickers/meow-haoqi/index.jsonl`。私人收藏不进仓库，部署时放进环境变量 `STICKER_EXTRA_DIR` 指向的目录：
+
+```
+$STICKER_EXTRA_DIR/
+  index.jsonl          # 每行 {id, desc, text, emotions, tags, use_when, nsfw}，只读取 wx- 开头的条目
+  wx/0001.gif          # wx-0001 对应 wx/0001.gif|png|jpg|webp，单张不超过 4MB
+  special/jiezhu.webp  # 「接住」附图
+```
+
+没有设置这个变量时只有猫图可搜；文件缺失、超过 4MB 的条目不会被搜到，直接指定也只会返回错误，不会发送。机器人回复里出现「接住」时，会紧跟着发一张 `special/jiezhu.webp`。这张图不占 3 分钟表情冷却，但同一会话 1 分钟内只发一次。
+
 ### 三端互发
 
 - 在 QQ 说「把这份会议纪要整理成 Word 发到 dc」，安忒洛斯会生成文档并投递到配置指定的 Discord 会话。

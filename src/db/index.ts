@@ -12,6 +12,8 @@ import type {
 import { nowIso } from "../util/misc.js";
 import { groupSearchTokens } from "../group-knowledge/tokens.js";
 
+const QQ_STICKER_COOLDOWN_MS = 180_000;
+
 export interface DBRow_Message {
   id: number;
   event_key: string;
@@ -266,6 +268,13 @@ const MIGRATIONS: string[] = [
   `
   ALTER TABLE send_tasks ADD COLUMN account_id TEXT;
   CREATE INDEX IF NOT EXISTS idx_send_tasks_account_status ON send_tasks(account_id, status, id);
+  `,
+  `
+  CREATE TABLE IF NOT EXISTS qq_sticker_cooldowns (
+    scope_key TEXT PRIMARY KEY,
+    task_id INTEGER NOT NULL,
+    available_at_ms INTEGER NOT NULL
+  );
   `,
 ];
 
@@ -656,6 +665,25 @@ export class Database {
     this.db
       .prepare("UPDATE send_tasks SET attempts = attempts + 1, updated_at = ? WHERE id = ?")
       .run(nowIso(), id);
+  }
+
+  /** scopeKey 为「账号|会话」，每个群聊、私聊各自冷却。 */
+  tryReserveQqSticker(scopeKey: string, taskId: number, cooldownMs = QQ_STICKER_COOLDOWN_MS): boolean {
+    const now = Date.now();
+    const result = this.db.prepare(`
+      INSERT INTO qq_sticker_cooldowns (scope_key, task_id, available_at_ms) VALUES (?, ?, ?)
+      ON CONFLICT(scope_key) DO UPDATE SET task_id = excluded.task_id, available_at_ms = excluded.available_at_ms
+      WHERE available_at_ms <= ? AND NOT EXISTS (
+        SELECT 1 FROM send_tasks WHERE id = qq_sticker_cooldowns.task_id
+        AND id != excluded.task_id AND status = 'in_flight'
+      )`).run(scopeKey, taskId, now + cooldownMs, now);
+    return result.changes === 1;
+  }
+
+  finishQqSticker(scopeKey: string, taskId: number, status: "confirmed" | "failed" | "unknown", cooldownMs = QQ_STICKER_COOLDOWN_MS): void {
+    const availableAt = status === "failed" ? 0 : Date.now() + cooldownMs;
+    this.db.prepare("UPDATE qq_sticker_cooldowns SET available_at_ms = ? WHERE scope_key = ? AND task_id = ?")
+      .run(availableAt, scopeKey, taskId);
   }
 
   resetInFlightTasks(accountId?: string): { requeued: number; unknowned: number } {

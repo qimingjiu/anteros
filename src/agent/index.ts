@@ -51,7 +51,7 @@ import type { JituiMemory } from "../memory/jitui.js";
 import { GroupKnowledge, groupLinkIdentity, firstReadSentence } from "../group-knowledge/index.js";
 import { createReadFileTool, type IncomingDocumentService } from "../documents/incoming.js";
 import { INCOMING_FILE_REASONS, INCOMING_FILE_STAGES } from "../documents/incoming-errors.js";
-import { ReplyImageStore, type NumberedToolImage, type SendImageService } from "../tools/send-image.js";
+import { JIEZHU_TRIGGER, ReplyImageStore, type NumberedToolImage, type SendImageService } from "../tools/send-image.js";
 import { OWNER_NAME, HAREM_SSH_TARGET, HAREM_SSH_KEY, HAREM_SSH_ROOT } from "../util/owner.js";
 
 const log = logger("agent");
@@ -2256,6 +2256,7 @@ export class Agent {
         if (!queued.reused) {
           this.replyLimits.recordReply(request, text);
           if (request.kind === "direct") this.rememberDirectSession(m);
+          await this.followJiezhu(m, text, room);
         }
         return;
       } catch { /* 退回文字 */ }
@@ -2282,7 +2283,14 @@ export class Agent {
       this.replyLimits.recordReply(request, text);
       // Allow a full two minutes after the answer, including slow tool tasks.
       if (request.kind === "direct") this.rememberDirectSession(m);
+      await this.followJiezhu(m, text, room);
     }
+  }
+
+  /** 2026-12-04：回复里说了「接住」就跟一张接住图（每会话 1 分钟一次）；发不出不影响正文。 */
+  private async followJiezhu(m: MessageRecord, text: string, room?: string): Promise<void> {
+    if (!this.sendImage || !text.includes(JIEZHU_TRIGGER)) return;
+    try { await this.sendImage.sendJiezhu(m, text, room); } catch { /* 附图失败不影响回复 */ }
   }
 
   private async sendModelErrorNotice(m: MessageRecord, error?: unknown): Promise<void> {
